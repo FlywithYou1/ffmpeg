@@ -1,7 +1,7 @@
 {
   "name": "ffmpeg-build",
   "version": "1.0.0",
-  "builtin-baseline": "5c8b3700af43c3ea5f3f8ddc864ad5dd5b9f372e",
+  "builtin-baseline": "a06f181f28277b10436c3d239af078d6d0c1bc32",
   "dependencies": [
     "pkgconf",
     "sdl2",
