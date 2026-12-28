@@ -6,19 +6,25 @@ if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP -or -not $env:GITHUB_ENV)
 $source = Join-Path $env:RUNNER_TEMP 'avm'
 $build = Join-Path $source 'build'
 $prefix = Join-Path $env:RUNNER_TEMP 'avm-install'
-# Follow the av2-enc branch head; the resolved commit is logged for the record.
-& git clone --depth 1 --branch av2-enc https://github.com/AOMediaCodec/avm.git $source
+# Follow the upstream main branch head (encoder work moved to main); the resolved
+# commit is logged for the record.
+& git clone --depth 1 --branch main https://github.com/AOMediaCodec/avm.git $source
 if ($LASTEXITCODE -ne 0) { throw 'AVM clone failed' }
 Write-Host "AVM commit: $(& git -C $source rev-parse HEAD)"
 # av2_loopfilter.c declares these two in the header but defines them AVM_INLINE,
 # which is plain __inline for MSVC. clang inlines them on x64 by luck, but ARM64
-# links ethread.c against them and fails with "undefined symbol".
+# links ethread.c against them and fails with "undefined symbol". Upstream may
+# already have switched one or both to a regular external definition.
 $loopfilter = Join-Path $source 'av2\common\av2_loopfilter.c'
 $text = Get-Content -LiteralPath $loopfilter -Raw
 foreach ($symbol in @('loop_filter_tip_plane', 'setup_tip_dst_planes')) {
-    $pattern = "(?m)^AVM_INLINE void $symbol\("
-    if ($text -notmatch $pattern) { throw "AVM inline declaration changed: $symbol" }
-    $text = $text -replace $pattern, "void $symbol("
+    $inlinePattern = "(?m)^AVM_INLINE void $symbol\("
+    $externalPattern = "(?m)^void $symbol\("
+    if ($text -match $inlinePattern) {
+        $text = $text -replace $inlinePattern, "void $symbol("
+    } elseif ($text -notmatch $externalPattern) {
+        throw "AVM inline declaration changed: $symbol"
+    }
 }
 [IO.File]::WriteAllText($loopfilter, $text, [Text.UTF8Encoding]::new($false))
 $cmakeArgs = @('-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_SHARED_LIBS=OFF',
@@ -36,16 +42,21 @@ if ($isArm64) {
     $env:CC = $clangCl
     $env:CXX = $clangCl
     # Windows ARM64 guarantees baseline NEON; retain AVM_SIMD_CAPS and its mask
-    # without executing the ARM32-only __emit probe in the MSVC detection path.
+    # without executing the ARM32-only __emit probe. Upstream may already skip
+    # the probe for _M_ARM64, in which case leave the file untouched.
     $cpuDetectPath = Join-Path $source 'avm_ports\arm_cpudetect.c'
     $cpuDetect = Get-Content -LiteralPath $cpuDetectPath -Raw
     $cpuDetectGuard = '#if !CONFIG_RUNTIME_CPU_DETECT || defined(__APPLE__)'
-    if ([regex]::Matches($cpuDetect, [regex]::Escape($cpuDetectGuard)).Count -ne 1) {
+    $upstreamGuard = "$cpuDetectGuard || defined(_M_ARM64)"
+    if ($cpuDetect.Contains($upstreamGuard)) {
+        Write-Host 'AVM already bypasses the ARM32 CPU probe on Windows ARM64'
+    } elseif ([regex]::Matches($cpuDetect, [regex]::Escape($cpuDetectGuard)).Count -eq 1) {
+        $cpuDetect = $cpuDetect.Replace($cpuDetectGuard,
+            "$cpuDetectGuard || (defined(_WIN32) && defined(_M_ARM64))")
+        [IO.File]::WriteAllText($cpuDetectPath, $cpuDetect, [Text.UTF8Encoding]::new($false))
+    } else {
         throw 'AVM CPU detection guard changed; review the Windows ARM64 patch'
     }
-    $cpuDetect = $cpuDetect.Replace($cpuDetectGuard,
-        "$cpuDetectGuard || (defined(_WIN32) && defined(_M_ARM64))")
-    [IO.File]::WriteAllText($cpuDetectPath, $cpuDetect, [Text.UTF8Encoding]::new($false))
     # Use Clang's NEON vector support with the MSVC ABI and ARM64 SDK libraries.
     $cmakeArgs += @("-DCMAKE_C_COMPILER=$clangCl", "-DCMAKE_CXX_COMPILER=$clangCl",
         '-DCMAKE_C_COMPILER_TARGET=aarch64-pc-windows-msvc', '-DCMAKE_CXX_COMPILER_TARGET=aarch64-pc-windows-msvc',

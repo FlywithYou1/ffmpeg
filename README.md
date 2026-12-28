@@ -64,7 +64,7 @@ Windows 使用 **/MT 静态运行时** 和 vcpkg 静态依赖；显卡驱动、�
 | `ffmpeg-linux-arm-av2.tar.xz` | Linux ARM64 | VAAPI / CPU |
 | `ffmpeg-macos-arm-av2.tar.xz` | macOS ARM64 | VideoToolbox |
 
-这些产物额外包含 [AOMediaCodec/avm `av2-enc` 分支](https://github.com/AOMediaCodec/avm/tree/av2-enc) 的 `avmenc`、`avmdec` 和许可证，CI 每次构建都跟随该分支最新提交，实际提交号打印在构建日志并记入包的源码清单。该分支提供 AArch64 专用 NEON、CRC、DotProd、I8MM 和 SVE/SVE2 优化；Linux/macOS ARM64 构建显式启用基础 NEON 并校验生成的 `HAVE_NEON`/`AVM_ARCH_AARCH64`，x86 构建校验 NASM 目标，AVM 悄悄关掉 SIMD 时立即失败。恢复了 AVM 内置 libyuv、WebM I/O 和 Lanczos resampling。AV2 使用独立工具编解码，**不是 FFmpeg 原生 AV2 支持**；原有 libaom 的 AV1 支持保留。Windows ARM64 使用 VS `clang-cl` 和 MSVC ABI，显式指定 `aarch64-pc-windows-msvc` 目标并启用 AVM NEON。CPU 探测使用 Windows ARM64 保证支持的基础 NEON，避开上游 ARM32 `__emit` 探针，并保留 `AVM_SIMD_CAPS`/`AVM_SIMD_CAPS_MASK` 控制；CI 检查生成配置中的 `AVM_ARCH_AARCH64=1` 和 `HAVE_NEON=1`，并执行 AV2 编解码往返测试。
+这些产物额外包含 [AOMediaCodec/avm `main` 分支](https://github.com/AOMediaCodec/avm/tree/main) 的 `avmenc`、`avmdec` 和许可证（AVM 编码器工作已合并到上游 `main`），CI 每次构建都跟随 `main` 最新提交，实际提交号打印在构建日志并记入包的源码清单。该分支提供 AArch64 专用 NEON、CRC、DotProd、I8MM 和 SVE/SVE2 优化；Linux/macOS ARM64 构建显式启用基础 NEON 并校验生成的 `HAVE_NEON`/`AVM_ARCH_AARCH64`，x86 构建校验 NASM 目标，AVM 悄悄关掉 SIMD 时立即失败。恢复了 AVM 内置 libyuv、WebM I/O 和 Lanczos resampling。AV2 使用独立工具编解码，**不是 FFmpeg 原生 AV2 支持**；原有 libaom 的 AV1 支持保留。Windows ARM64 使用 VS `clang-cl` 和 MSVC ABI，显式指定 `aarch64-pc-windows-msvc` 目标并启用 AVM NEON。CPU 探测使用 Windows ARM64 保证支持的基础 NEON，避开上游 ARM32 `__emit` 探针，并保留 `AVM_SIMD_CAPS`/`AVM_SIMD_CAPS_MASK` 控制；CI 检查生成配置中的 `AVM_ARCH_AARCH64=1` 和 `HAVE_NEON=1`，并执行 AV2 编解码往返测试。
 
 Windows x86_64 的 AVM 同样使用 VS `clang-cl`，保留 Release、`/MT`、NASM 和现有 SIMD 配置；FFmpeg 及其他依赖的编译器不变。
 
@@ -96,7 +96,7 @@ avmdec --codec=av2 -o decoded.y4m output.ivf
 - [Git for Windows](https://git-scm.com/) (提供 Bash 环境)
 - [vcpkg](https://github.com/microsoft/vcpkg)（Windows 使用本仓库 `vcpkg.json` 锁定依赖；包括 libjxl、x64 的 libvpl。zimg 通过共享脚本从源码编译）
 - [NASM](https://www.nasm.us/) (x86/x64 汇编优化)
-- [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (NVIDIA GPU 加速；Linux/Windows CI 使用 [mjun0812/setup-cuda](https://github.com/mjun0812/setup-cuda)，每次构建自动安装 NVIDIA 最新稳定版；安装器失败会自动重试一次，仅在 GitHub Actions runner 执行)
+- [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (NVIDIA GPU 加速；Linux/Windows x86_64 CI 使用 [mjun0812/setup-cuda](https://github.com/mjun0812/setup-cuda)，每次构建自动安装 NVIDIA 最新稳定版；Windows ARM64 CI 直接从 NVIDIA redistributable 归档组装 nvcc/cudart/crt/CCCL/NVVM 最小组件，不运行安装器；仅在 GitHub Actions runner 执行)
 - [Meson](https://mesonbuild.com/) + [Ninja](https://ninja-build.org/) (VMAF 构建)
 - Python 3、CMake；NVIDIA FFmpeg 直接用 CUDA Toolkit 的 `nvcc` 编译 CUDA 代码（Clang 只用于 Windows 的 clang-cl 与 AVM 交叉编译）
 
@@ -270,10 +270,10 @@ GitHub 官方托管 runner **没有任何 GPU**——[官方规格表](https://d
 
 要用 RTX Spark 跑 CI，只能自建 runner 并打自定义标签（如 `runs-on: [self-hosted, linux, ARM64, gpu]`），本项目未配置。由此带来四条硬限制：
 
-1. **Windows ARM64 的 CUDA 编译需要自己清理磁盘并绕过硬件检查。** 标准 runner 只有 14 GB 磁盘，CUDA local 安装包解压后远超；CI 会先删除 Android/JDK/dotnet 等无关组件腾空间。此外无 NVIDIA 显卡时安装器会返回 `0xE0E00059`，因此这条路径比 x86_64 脆弱，失败时该 job 会红，但**不影响其他产物**。
+1. **Windows ARM64 的 CUDA 只做编译验证。** 标准 runner 只有 14 GB 磁盘，无法容纳完整 CUDA local 安装包；CI 直接从 NVIDIA 官方 redistributable 归档解出 nvcc、cudart、crt、CCCL 与 NVVM 等最小组件，不运行安装器。构建机没有 NVIDIA 显卡，无法运行实际 CUDA/NVENC 编码；这条路径比 x86_64 脆弱，失败时该 job 会红，但**不影响其他产物**。
 2. **Windows ARM64 的 NVENC/NVDEC 只能验证「注册」，不能验证「编码」。** FFmpeg 的 `nvenc`/`cuvid` 只依赖 `nv-codec-headers`，运行时通过 `dlopen` 加载驱动 DLL（Arm64X 代理 `nvEncodeAPI.dll`）。所以在 Snapdragon runner 上能编译、能确认编码器已注册，但没有驱动和显卡，实际编码无法测试。发布产物在真正的 NVIDIA ARM 硬件上**未经验证**。
 3. **Linux ARM64 的 NVIDIA 产物（`ffmpeg-linux-arm-nvidia.tar.xz`）同样只有注册级验证。** 它用 SBSA 版 CUDA 工具包编译，CUDA 滤镜和 NVENC 都编进去了，但构建机没有 NVIDIA GPU，无法做实际编码。
-4. **CUDA 架构探测覆盖不到 RTX Spark。** DGX Spark 的 GB10 是 **compute capability 12.1（sm_121）**，而 CI 的探测候选是 `sm_75/80/90/100/110`。即使将来在 Spark 上构建，也需要显式加 `sm_121` 目标；当前产物不含该架构，PTX 可由驱动 JIT 兼容运行，但不会有针对性地优化。
+4. **CUDA 架构探测按目标选择。** Linux x86_64 固定使用便携的 `sm_75`；Linux/Windows ARM64 依次探测 `sm_121/110/100/90/80`（Windows ARM64 还尝试 `sm_75`）；Windows x86_64 依次探测 `sm_75/80/90/100`。构建机均无 NVIDIA GPU，无法运行实际 CUDA 编解码测试；产物在真实硬件上的兼容性仍需自行验证。
 
 #### RTX Spark 硬件事实（供自建 runner 参考）
 

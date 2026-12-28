@@ -5,9 +5,10 @@ set -Eeuo pipefail
 : "${RUNNER_TEMP:?}" "${GITHUB_ENV:?}"
 ROOT="${RUNNER_TEMP}/avm"
 P="${RUNNER_TEMP}/avm-install"
-# Follow the av2-enc branch head; libaom remains the separate AV1 implementation.
-# The resolved commit is logged and recorded in the package source manifest.
-git clone --depth 1 --branch av2-enc https://github.com/AOMediaCodec/avm.git "$ROOT"
+# Follow the upstream main branch head (encoder work moved to main); libaom
+# remains the separate AV1 implementation. The resolved commit is logged and
+# recorded in the package source manifest.
+git clone --depth 1 --branch main https://github.com/AOMediaCodec/avm.git "$ROOT"
 echo "AVM commit: $(git -C "$ROOT" rev-parse HEAD)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 # Encoder, decoder, apps, libyuv, WebM and Lanczos are AVM defaults; NASM is not.
 args=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF

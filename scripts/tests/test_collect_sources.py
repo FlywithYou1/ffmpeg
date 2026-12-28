@@ -130,6 +130,83 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(records, [])
         self.assertTrue(any("snappy" in omission for omission in omissions))
 
+    def test_launchpad_source_urls_extract_exact_version_files(self):
+        document = (
+            '<html><a href="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/expat/2.7.4-1ubuntu0.5/expat_2.7.4.orig.tar.gz">orig</a>'
+            '<a href="/ubuntu/+archive/primary/+sourcefiles/expat/2.7.4-1ubuntu0.5/expat_2.7.4-1ubuntu0.5.debian.tar.xz">debian</a>'
+            '<a href="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/expat/2.7.4-1ubuntu0.5/expat_2.7.4-1ubuntu0.5.dsc">dsc</a>'
+            '<a href="https://launchpadlibrarian.net/1/expat_2.7.4-1ubuntu0.4.diff.gz">diff</a></html>'
+        )
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = document.encode()
+        with mock.patch.object(collect.urllib.request, "urlopen", return_value=response):
+            urls = collect.launchpad_source_urls("expat", "2.7.4-1ubuntu0.5")
+        self.assertEqual(len(urls), 3)
+        self.assertTrue(all("+sourcefiles/expat/2.7.4-1ubuntu0.5/" in url for url in urls))
+        self.assertTrue(any(url.endswith(".dsc") for url in urls))
+
+    def test_linux_collector_falls_back_to_launchpad_for_removed_version(self):
+        # The runner image may still carry an installed binary whose source
+        # version has already been deleted from the apt Sources index.
+        work = self.root / "work"
+        urls = [
+            "https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/expat/2.7.4-1ubuntu0.5/expat_2.7.4.orig.tar.gz",
+            "https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/expat/2.7.4-1ubuntu0.5/expat_2.7.4-1ubuntu0.5.debian.tar.xz",
+            "https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/expat/2.7.4-1ubuntu0.5/expat_2.7.4-1ubuntu0.5.dsc",
+        ]
+
+        def fake_download(url, target, algorithm, expected):
+            Path(target).write_text(url, encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            args = [str(arg) for arg in args]
+            if args[:2] == ["apt-get", "source"]:
+                return result("E: Version '2.7.4-1ubuntu0.5' for 'expat' was not found", code=100)
+            if args[:2] == ["dpkg-source", "-x"]:
+                extracted = work / "expat-2.7.4"
+                extracted.mkdir(parents=True, exist_ok=True)
+                (extracted / "README").write_text("expat source", encoding="utf-8")
+                return result("dpkg-source: info: extracting expat")
+            raise AssertionError(args)
+
+        modules = [{"module": "fontconfig", "pcfile": "/usr/lib/pkgconfig/fontconfig.pc", "version": "2.17.1"}]
+        with mock.patch.object(collect, "enable_deb_src"), \
+             mock.patch.object(collect, "dpkg_owner", return_value="libfontconfig1-dev"), \
+             mock.patch.object(collect, "dpkg_source_package",
+                               return_value={"source_package": "expat", "source_version": "2.7.4-1ubuntu0.5"}), \
+             mock.patch.object(collect, "launchpad_source_urls", return_value=urls), \
+             mock.patch.object(collect, "download", side_effect=fake_download), \
+             mock.patch.object(collect, "run", side_effect=fake_run) as runner:
+            records, omissions = collect.collect_linux(self.root, modules)
+
+        self.assertEqual(omissions, [])
+        self.assertEqual([record["id"] for record in records], ["dpkg:expat@2.7.4-1ubuntu0.5"])
+        self.assertIn("sources/dpkg/expat-2.7.4-1ubuntu0.5/README", records[0]["files"])
+        self.assertTrue(any("dpkg-source -x" in " ".join(map(str, call.args[0]))
+                            for call in runner.call_args_list))
+
+    def test_linux_collector_reports_launchpad_fallback_failure(self):
+        modules = [{"module": "fontconfig", "pcfile": "/usr/lib/pkgconfig/fontconfig.pc", "version": "2.17.1"}]
+
+        def fake_run(args, **kwargs):
+            if [str(arg) for arg in args][:2] == ["apt-get", "source"]:
+                return result("E: Version not found", code=100)
+            raise AssertionError(args)
+
+        with mock.patch.object(collect, "enable_deb_src"), \
+             mock.patch.object(collect, "dpkg_owner", return_value="libfontconfig1-dev"), \
+             mock.patch.object(collect, "dpkg_source_package",
+                               return_value={"source_package": "expat", "source_version": "2.7.4-1ubuntu0.5"}), \
+             mock.patch.object(collect, "launchpad_source_urls",
+                               side_effect=collect.CollectError("no Launchpad page")), \
+             mock.patch.object(collect, "run", side_effect=fake_run):
+            records, omissions = collect.collect_linux(self.root, modules)
+
+        self.assertEqual(records, [])
+        self.assertEqual(len(omissions), 1)
+        self.assertIn("apt-get source expat=2.7.4-1ubuntu0.5 failed", omissions[0])
+        self.assertIn("Launchpad fallback failed: no Launchpad page", omissions[0])
+
     def test_macos_collector_attributes_pc_less_module_by_library(self):
         keg = self.root / "Cellar" / "snappy" / "1.2.1" / "lib" / "libsnappy.dylib"
         keg.parent.mkdir(parents=True)

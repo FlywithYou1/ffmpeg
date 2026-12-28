@@ -725,86 +725,76 @@ jobs:
           version: 'latest'
           method: 'local'
 
-      - name: 精简磁盘（Windows ARM64 CUDA）
-        if: matrix.cuda_native_arm
-        shell: pwsh
-        # 标准 runner 只有 14 GB 磁盘，CUDA local 安装包解压后远超此值。
-        # 只删除本任务确定用不到的组件；Python/Node 等后续步骤仍需要。
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $targets = @(
-            'C:\Program Files\Android',
-            'C:\Program Files\Java',
-            'C:\Program Files\dotnet',
-            'C:\Program Files\Microsoft\jdk*',
-            'C:\Program Files\Go',
-            'C:\Program Files\Git\mingw64\share\doc',
-            'C:\hostedtoolcache\windows\Ruby',
-            'C:\hostedtoolcache\windows\Python'
-          )
-          foreach ($pattern in $targets) {
-            Get-Item -Path $pattern -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host "removing $($_.FullName)"
-              Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-          Get-PSDrive -Name C | ForEach-Object {
-            Write-Host ("free: {0:N1} GB" -f ($_.Free / 1GB))
-          }
-
       - name: 安装 CUDA 工具包（Windows ARM64）
         if: matrix.cuda_native_arm
         shell: pwsh
-        # setup-cuda 只支持 Windows x86_64；这里有原生 arm64 安装包，但要先从
-        # 归档里查最新的小版本号。下载失败重试一次，校验交给下一步。
+        # setup-cuda 只支持 Windows x86_64。Windows ARM64 直接使用 NVIDIA 官方
+        # 可再分发组件归档组装最小工具包，不运行安装器：安装器的完整默认安装
+        # 远超 runner 的 14 GB 磁盘，且无 GPU 的 Snapdragon 上会失败/长时间卡住。
         run: |
           $ErrorActionPreference = 'Stop'
           $base = 'https://developer.download.nvidia.com/compute/cuda'
-          # 只挑确实带 Windows arm64 安装包的版本，按从新到旧尝试。
+          # 只挑同时发布 Windows arm64 安装包与 redistrib 清单的版本。
           $version = $null
           foreach ($candidate in @('13.5', '13.4')) {
             try {
               $sums = (Invoke-WebRequest -UseBasicParsing "$base/${candidate}.0/docs/sidebar/md5sum.txt" -TimeoutSec 60).Content
+              Invoke-WebRequest -UseBasicParsing -Method Head "$base/redist/redistrib_${candidate}.0.json" -TimeoutSec 60 | Out-Null
             } catch { continue }
             if ($sums -split "`n" | Where-Object { $_ -match "cuda_${candidate}\.0_windows_arm64\.exe\s*$" }) {
               $version = $candidate
               break
             }
           }
-          if (-not $version) { throw 'No CUDA release with a Windows arm64 installer found' }
-          $file = Join-Path $env:RUNNER_TEMP "cuda_${version}.0_windows_arm64.exe"
-          $url = "$base/${version}.0/local_installers/cuda_${version}.0_windows_arm64.exe"
-          for ($i = 1; $i -le 2; $i++) {
-            Write-Host "Downloading $url (attempt $i/2)"
-            try {
-              Invoke-WebRequest -UseBasicParsing $url -OutFile $file -TimeoutSec 3600
-              break
-            } catch {
-              if ($i -eq 2) { throw "CUDA download failed: $_" }
+          if (-not $version) { throw 'No CUDA release with Windows arm64 redistributables found' }
+          $redistBase = "$base/redist"
+          $manifestUrl = "$redistBase/redistrib_${version}.0.json"
+          $manifestPath = Join-Path $env:RUNNER_TEMP "cuda-redist_${version}.0.json"
+          Invoke-WebRequest -UseBasicParsing $manifestUrl -OutFile $manifestPath -TimeoutSec 300
+          $redist = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $root = Join-Path $env:RUNNER_TEMP "cuda-${version}"
+          $cache = Join-Path $env:RUNNER_TEMP 'cuda-redist-cache'
+          New-Item -ItemType Directory -Force -Path $root, $cache | Out-Null
+          $components = @('cuda_nvcc', 'cuda_crt', 'cuda_cudart', 'cccl', 'libnvvm', 'libnvptxcompiler')
+          foreach ($component in $components) {
+            $package = $redist.PSObject.Properties[$component]
+            $entry = if ($package) { $package.Value.'windows-arm64' } else { $null }
+            if (-not $entry) { throw "CUDA component $component is not published for windows-arm64" }
+            $archive = Join-Path $cache ([IO.Path]::GetFileName($entry.relative_path))
+            $url = "$redistBase/$($entry.relative_path)"
+            for ($i = 1; $i -le 2; $i++) {
+              try {
+                Invoke-WebRequest -UseBasicParsing $url -OutFile $archive -TimeoutSec 1800
+                $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $entry.sha256.ToLowerInvariant()) { throw "SHA-256 mismatch for $component" }
+                break
+              } catch {
+                if ($i -eq 2) { throw "CUDA component $component download failed: $_" }
+              }
+            }
+            $unpack = Join-Path $cache 'unpack'
+            if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force }
+            Expand-Archive -LiteralPath $archive -DestinationPath $unpack -Force
+            $inner = @(Get-ChildItem -LiteralPath $unpack -Directory)
+            if ($inner.Count -ne 1) { throw "Unexpected archive layout for CUDA component $component" }
+            Get-ChildItem -LiteralPath $inner[0].FullName -Force | Copy-Item -Destination $root -Recurse -Force
+            Remove-Item -LiteralPath $archive, $unpack -Recurse -Force
+            Write-Host "installed CUDA $component $($package.Value.version)"
+          }
+          Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
+          $required = @('bin\nvcc.exe', 'bin\bin2c.exe', 'bin\fatbinary.exe', 'bin\cudafe++.exe',
+            'bin\ptxas.exe', 'bin\nvlink.exe', 'include\cuda_runtime.h', 'include\crt\host_config.h',
+            'include\cccl\cub\cub.cuh', 'lib\arm64\cuda.lib', 'lib\arm64\cudart.lib',
+            'nvvm\bin\cicc.exe', 'nvvm\libdevice\libdevice.10.bc')
+          foreach ($relative in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $root $relative))) {
+              throw "CUDA redistributable is incomplete: $relative is missing"
             }
           }
-          $root = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
-          Write-Host "Installing CUDA $version natively (arm64)"
-          # 组件名来自 NVIDIA 的 version_13.5.0.json（无版本后缀）。
-          # 先装 nvcc + cudart + crt 三件套；失败再退回完整默认集合
-          # （磁盘已在上一一步清理，够用）。
-          $attempts = @(
-            @('-y', '-gm2', '-s', 'cuda_nvcc', 'cuda_cudart', 'cuda_crt', '-n'),
-            @('-y', '-gm2', '-s', '-n')
-          )
-          $code = $null
-          foreach ($arguments in $attempts) {
-            Write-Host "cuda installer $($arguments -join ' ')"
-            & $file @arguments 2>&1 | ForEach-Object { Write-Host $_ }
-            $code = $LASTEXITCODE
-            if ($code -in @(0, 3010)) { break }
-            Write-Host "exit $code"
-          }
-          if ($code -notin @(0, 3010)) { throw "CUDA installer failed: $code" }
-          $cudaDir = Get-ChildItem -LiteralPath $root -Directory -Filter "v$version*" | Select-Object -First 1
-          if (-not $cudaDir) { throw "CUDA installed but no v$version directory under $root" }
-          echo "CUDA_HOME=$($cudaDir.FullName)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "CUDA: $($cudaDir.FullName)"
+          "CUDA_HOME=$root" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "$root\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          "$root\bin\arm64" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "CUDA: $root ($version)"
 
       - name: 校验 CUDA 工具包
         if: matrix.cuda
@@ -818,6 +808,8 @@ jobs:
           if (-not $cuda -and $found.Count -gt 0) { $cuda = $found[0].FullName }
           if (-not $cuda) { throw 'CUDA installation failed: no CUDA toolkit directory found' }
           if (-not (Test-Path "$cuda\bin\nvcc.exe")) { throw 'CUDA installation failed: nvcc.exe is missing' }
+          if (-not (Test-Path "$cuda\include\cuda_runtime.h")) { throw 'CUDA installation failed: cuda_runtime.h is missing' }
+          if (-not (Test-Path "$cuda\include\crt\host_config.h")) { throw 'CUDA installation failed: crt/host_config.h is missing' }
           echo "CUDA_HOME=$cuda" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "CUDA: $cuda"
 
@@ -936,7 +928,7 @@ jobs:
             PREPARE_ARGS+=(--cuda --include-dir "$P_MIXED/include" --include-dir "$VCPKG_INSTALLED/include")
             export CUDA_HOME="$(cygpath -u "$CUDA_HOME_MIXED")"
             export CUDA_PATH="$CUDA_HOME_MIXED" CUDACXX="$CUDA_HOME_MIXED/bin/nvcc.exe"
-            export PATH="$CUDA_HOME/bin:${PATH}"
+            export PATH="$CUDA_HOME/bin:$CUDA_HOME/bin/arm64:${PATH}"
           fi
           python3 "$GITHUB_WORKSPACE/scripts/ci/prepare-vmaf-windows.py" . "$COMPAT" "${PREPARE_ARGS[@]}"
           mkdir -p "$P/lib" "$P/lib/pkgconfig" "$P/include/libvmaf" "$P/share/libvmaf"
@@ -985,7 +977,9 @@ jobs:
           VMAF_VERSION=$(python3 -c "import json; print(json.load(open('build/meson-info/intro-projectinfo.json'))['version'])")
           VMAF_PRIVATE_LIBS="-lpthread_shim -ladvapi32"
           if [ "${{ matrix.cuda }}" = "true" ]; then
-            VMAF_PRIVATE_LIBS="-L${CUDA_HOME_MIXED}/lib/x64 -lcuda $VMAF_PRIVATE_LIBS"
+            CUDA_LIB_DIR="${CUDA_HOME_MIXED}/lib/${ARCH}"
+            [ -d "$CUDA_HOME/lib/${ARCH}" ] || CUDA_LIB_DIR="${CUDA_HOME_MIXED}/lib"
+            VMAF_PRIVATE_LIBS="-L${CUDA_LIB_DIR} -lcuda $VMAF_PRIVATE_LIBS"
           fi
           printf '%s\n' \
             "prefix=$P_MIXED" 'exec_prefix=${prefix}' 'libdir=${prefix}/lib' 'includedir=${prefix}/include' \
@@ -1043,8 +1037,9 @@ jobs:
             export CUDA_HOME="$(cygpath -u "$CUDA_HOME_MIXED")"
             export CUDA_PATH="$CUDA_HOME_MIXED"
             export CUDACXX="$CUDA_HOME_MIXED/bin/nvcc.exe"
-            export PATH="$CUDA_HOME/bin:${PATH}"
-            CL="${CUDA_HOME_MIXED}/lib/x64"; [ ! -d "$CUDA_HOME/lib/x64" ] && CL="${CUDA_HOME_MIXED}/lib"
+            export PATH="$CUDA_HOME/bin:$CUDA_HOME/bin/arm64:${PATH}"
+            CL="${CUDA_HOME_MIXED}/lib/${VSCMD_ARG_TGT_ARCH:-x64}"
+            [ -d "$CUDA_HOME/lib/${VSCMD_ARG_TGT_ARCH:-x64}" ] || CL="${CUDA_HOME_MIXED}/lib"
           fi
           if [ "${{ matrix.amf }}" = "true" ]; then
             AMF_DIR="$CI_BUILD_ROOT/AMF"
@@ -1467,7 +1462,7 @@ jobs:
             | `ffmpeg-linux-arm-av2.tar.xz` | VAAPI / CPU | avmenc / avmdec |
             | `ffmpeg-macos-arm-av2.tar.xz` | VideoToolbox | avmenc / avmdec |
 
-            AV2 由 AVM 的独立工具提供（每次构建跟 `av2-enc` 分支最新提交，提交号见构建日志与包内清单），不是 FFmpeg 原生编解码器；原有 libaom AV1 保留。
+            AV2 由 AVM 的独立工具提供（每次构建跟上游 `main` 分支最新提交，提交号见构建日志与包内清单），不是 FFmpeg 原生编解码器；原有 libaom AV1 保留。
 
             > 所有构建均包含： SDL2 (ffplay) + libx264 + libx265 + libvpx + libopus + libvorbis + libtheora + libaom + libwebp + libass + libfreetype + fontconfig + libzimg + libsoxr + libopenjpeg + libsnappy
             > 所有构建启用 libjxl / JPEG XL 与 libvmaf，并带 `--enable-nonfree`（FFmpeg 会标记为 nonfree and unredistributable）。

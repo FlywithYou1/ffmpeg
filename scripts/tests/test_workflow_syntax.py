@@ -65,9 +65,24 @@ class WorkflowSyntaxTests(unittest.TestCase):
     def test_avm_follows_the_branch_head(self):
         for name in ('build-avm.sh', 'build-avm-windows.ps1'):
             script = (ROOT / 'scripts/ci' / name).read_text()
-            self.assertIn('--branch av2-enc', script)
+            self.assertIn('--branch main', script)
+            self.assertNotIn('--branch av2-enc', script)
             self.assertNotRegex(script, r'\b224c347d')
         self.assertFalse((ROOT / 'scripts/ci/avm-ref.txt').exists())
+
+    def test_windows_arm64_cuda_uses_minimal_redistributables(self):
+        # The 2.6 GB local installer could not fit the 14 GB runner and an
+        # install with no GPU/disk space killed the runner. Assemble only the
+        # needed compiler/runtime packages from NVIDIA's redistributable zips.
+        text = (ROOT / '.github/workflows/build-ffmpeg.yml').read_text()
+        windows = text.split('  windows:', 1)[1].split('  macos-arm:', 1)[0]
+        self.assertIn('redistrib_${version}.0.json', windows)
+        self.assertIn("$components = @('cuda_nvcc', 'cuda_crt', 'cuda_cudart', 'cccl', 'libnvvm', 'libnvptxcompiler')", windows)
+        self.assertNotIn("'-s', 'cuda_nvcc'", windows)
+        self.assertNotIn("@('-y', '-gm2', '-s', '-n')", windows)
+        self.assertIn('CUDA_LIB_DIR="${CUDA_HOME_MIXED}/lib/${ARCH}"', windows)
+        self.assertIn('CL="${CUDA_HOME_MIXED}/lib/${VSCMD_ARG_TGT_ARCH:-x64}"', windows)
+        self.assertNotIn(r"C:\hostedtoolcache\windows\Python", windows)
 
     def test_pwsh_blocks_avoid_readonly_variables(self):
         # $HOME/$Host/$Error etc. are read-only in PowerShell; assigning them

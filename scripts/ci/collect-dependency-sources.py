@@ -16,6 +16,7 @@ is an omission, and an omission makes the whole inventory incomplete.
 """
 import argparse
 import hashlib
+import html
 import json
 import os
 import platform
@@ -24,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -225,6 +227,57 @@ def dpkg_source_package(binary_package):
     return {"source_package": parts[1], "source_version": parts[2]}
 
 
+LAUNCHPAD_SOURCE_URL = "https://launchpad.net/ubuntu/+source/{name}/{version}"
+
+
+def launchpad_source_urls(name, version):
+    """Return the direct source-file URLs Launchpad lists for an exact version.
+
+    Ubuntu drops superseded source versions from the apt Sources index while
+    the runner image can still carry the matching binary package. Launchpad
+    keeps the version's page (and files) available, so the collector can still
+    obtain the corresponding source instead of recording a false omission.
+    """
+    source_version = str(version).split(":", 1)[-1]
+    page = LAUNCHPAD_SOURCE_URL.format(
+        name=urllib.parse.quote(name), version=urllib.parse.quote(source_version))
+    request = urllib.request.Request(page, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            document = response.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise CollectError(f"Launchpad source page unavailable for {name}={version}: {exc}") from exc
+    urls = []
+    for href in re.findall(r'<a[^>]+href="([^"]+)"', document):
+        href = html.unescape(href)
+        if "+sourcefiles/" not in href:
+            continue
+        url = urllib.parse.urljoin(page, href)
+        if url not in urls:
+            urls.append(url)
+    if not any(url.lower().endswith(".dsc") for url in urls):
+        raise CollectError(f"Launchpad has no source files for {name}={version}")
+    return urls
+
+
+def fetch_launchpad_source(work, name, version):
+    urls = launchpad_source_urls(name, version)
+    downloaded = []
+    for url in urls:
+        filename = urllib.parse.unquote(Path(urllib.parse.urlparse(url).path).name)
+        if not filename:
+            continue
+        target = work / filename
+        download(url, target, "sha256", None)
+        downloaded.append(target)
+    dsc = next((path for path in downloaded if path.suffix == ".dsc"), None)
+    if dsc is None:
+        raise CollectError(f"Launchpad source for {name}={version} has no .dsc file")
+    result = run(["dpkg-source", "-x", str(dsc)], cwd=work, check=False, timeout=3600)
+    if result.returncode:
+        raise CollectError(f"dpkg-source -x {dsc.name} failed: {result.stdout.strip()[:400]}")
+
+
 def collect_linux(output, modules):
     records = []
     omissions = []
@@ -249,13 +302,18 @@ def collect_linux(output, modules):
         name, version = source["source_package"], source["source_version"]
         result = run(["apt-get", "source", f"{name}={version}"], cwd=work, check=False, timeout=3600)
         if result.returncode:
-            omissions.append(f"apt-get source {name}={version} failed: {result.stdout.strip()[:400]}")
-            continue
+            try:
+                fetch_launchpad_source(work, name, version)
+            except (CollectError, OSError) as exc:
+                detail = result.stdout.strip()[:400]
+                omissions.append(f"apt-get source {name}={version} failed: {detail}; "
+                                 f"Launchpad fallback failed: {exc}")
+                continue
         extracted = work / f"{name}-{version}"
         if not extracted.is_dir():
             candidates = sorted(p for p in work.iterdir() if p.is_dir() and p.name.startswith(name))
             if not candidates:
-                omissions.append(f"apt-get source {name}={version} produced no directory")
+                omissions.append(f"{name}={version}: source extraction produced no directory")
                 continue
             extracted = candidates[0]
         # Debian versions may carry an epoch ("1:0.17.4-2"); ":" is not portable
