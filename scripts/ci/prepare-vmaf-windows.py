@@ -171,6 +171,23 @@ def prepare(source, compat, architecture, cuda=False, include_dirs=()):
                 text = text.replace("__builtin_clz(", "_CountLeadingZeros(")
             if "#include <intrin.h>" not in text:
                 text = "#include <intrin.h>\n" + text
+            if relative == "src/feature/integer_vif.h" and "VMAF_VIF_CLZ32" not in text:
+                # nvcc's arm64 device frontend has no __builtin_clz; use the
+                # CUDA intrinsic in device code and the MSVC intrinsic on host.
+                text = text.replace("__builtin_clzll(temp)", "VMAF_VIF_CLZ64(temp)")
+                text = text.replace("__builtin_clz(temp)", "VMAF_VIF_CLZ32(temp)")
+                text = (
+                    "#if defined(__CUDA_ARCH__)\n"
+                    "#define VMAF_VIF_CLZ32(x) __clz((int)(x))\n"
+                    "#define VMAF_VIF_CLZ64(x) __clzll((long long)(x))\n"
+                    "#elif defined(_MSC_VER)\n"
+                    "#define VMAF_VIF_CLZ32(x) _CountLeadingZeros((unsigned int)(x))\n"
+                    "#define VMAF_VIF_CLZ64(x) _CountLeadingZeros64((unsigned long long)(x))\n"
+                    "#else\n"
+                    "#define VMAF_VIF_CLZ32(x) __builtin_clz(x)\n"
+                    "#define VMAF_VIF_CLZ64(x) __builtin_clzll(x)\n"
+                    "#endif\n" + text
+                )
         if relative in ("src/feature/mkdirp.c", "src/feature/mkdirp.h", "src/log.c", "src/feature/cuda/integer_adm_cuda.c"):
             if "#ifndef VMAF_MODE_T" not in text:
                 text = text.replace("#include <sys/types.h>", "#include <sys/types.h>\n#ifndef VMAF_MODE_T\n#define VMAF_MODE_T\ntypedef int mode_t;\n#endif")

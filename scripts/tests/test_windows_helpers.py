@@ -114,6 +114,24 @@ class VmafPatchTests(FixtureTest):
         self.assertIn('#include <intrin.h>', (source / 'src/feature/integer_adm.c').read_text())
         self.assertIn('vld1q_s32(lane_values)', (source / 'src/feature/arm64/adm_neon.c').read_text())
 
+    def test_arm64_cuda_vif_clz_uses_cuda_device_intrinsics(self):
+        source = self.root / 'libvmaf'
+        header = (
+            'static inline int f(const uint32_t *t, uint32_t temp) { int k = __builtin_clz(temp); return k; }\n'
+            'static inline int g(const uint64_t *t, uint64_t temp) { int k = __builtin_clzll(temp); return k; }\n'
+        )
+        self.put('libvmaf/src/feature/integer_vif.h', header)
+        vmaf.prepare(source, self.root / 'compat', 'arm64', True, ['C:/dependency/include'])
+        patched = (source / 'src/feature/integer_vif.h').read_text()
+        self.assertIn('VMAF_VIF_CLZ32(temp)', patched)
+        self.assertIn('VMAF_VIF_CLZ64(temp)', patched)
+        self.assertIn('#if defined(__CUDA_ARCH__)', patched)
+        self.assertIn('__clz((int)(x))', patched)
+        self.assertIn('__clzll((long long)(x))', patched)
+        self.assertIn('_CountLeadingZeros64((unsigned long long)(x))', patched)
+        vmaf.prepare(source, self.root / 'compat', 'arm64', True, ['C:/dependency/include'])
+        self.assertEqual(patched, (source / 'src/feature/integer_vif.h').read_text())
+
 
 @unittest.skipUnless(shutil.which('pwsh') or shutil.which('powershell'), 'PowerShell unavailable')
 class PowerShellHelperTests(FixtureTest):
