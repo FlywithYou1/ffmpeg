@@ -51,7 +51,7 @@ class WorkflowSyntaxTests(unittest.TestCase):
         self.assertNotIn('if: false', text)
         for platform in ('linux', 'windows', 'macos'):
             self.assertIn(f'collect-dependency-sources.py --platform {platform}', text)
-        self.assertNotIn('sudo apt-get upgrade', text)
+        self.assertIn('sudo apt-get upgrade -y -qq', text)
         self.assertNotIn('- id: x86-all-av2', text)
         self.assertNotIn('- id: arm64-av2', text)
         for job, following in (('linux', 'windows'), ('windows', 'macos-arm'), ('macos-arm', 'release')):
