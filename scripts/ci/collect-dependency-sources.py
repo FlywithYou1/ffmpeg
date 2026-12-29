@@ -133,11 +133,18 @@ def resolve_modules(pkg_config, modules, install_root):
             copied_shim = False
         if copied_shim and prefix:
             real_prefix = Path(prefix).resolve()
-            for subdir in ("lib", "share"):
-                candidate = real_prefix / subdir / "pkgconfig" / (module + ".pc")
-                if candidate.is_file():
-                    path = candidate
-                    break
+            candidates = []
+            libdir_query = run([pkg_config, "--variable=libdir", module], check=False, timeout=60)
+            libdir = libdir_query.stdout.strip() if libdir_query.returncode == 0 else ""
+            if libdir:
+                candidates.append(Path(libdir) / "pkgconfig" / (module + ".pc"))
+            for subdir in ("lib", "lib64", "share"):
+                candidates.append(real_prefix / subdir / "pkgconfig" / (module + ".pc"))
+            candidates.extend(sorted(real_prefix.glob(f"lib/*/pkgconfig/{module}.pc")))
+            candidates.extend(sorted(real_prefix.glob(f"lib64/*/pkgconfig/{module}.pc")))
+            original = next((candidate for candidate in candidates if candidate.is_file()), None)
+            if original is not None:
+                path = original
         resolved.append({"module": module, "pcfile": str(path), "version": version or "unknown"})
     return resolved
 

@@ -165,6 +165,34 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(Path(resolved[0]["pcfile"]).resolve(), (keg_pc / "x264.pc").resolve())
         self.assertEqual(resolved[0]["version"], "0.164")
 
+    def test_resolve_modules_redirects_multiarch_linux_shim(self):
+        # linux-pc-fallbacks.sh regenerates libopenjp2.pc/kvazaar.pc inside the
+        # install prefix while their declared libdir points at the multiarch
+        # directory that holds the dpkg-owned original .pc file.
+        install = self.root / "install"
+        shim_dir = install / "lib" / "pkgconfig"
+        shim_dir.mkdir(parents=True)
+        libdir = self.root / "usr" / "lib" / "x86_64-linux-gnu"
+        multiarch = libdir / "pkgconfig"
+        multiarch.mkdir(parents=True)
+        (shim_dir / "libopenjp2.pc").write_text("prefix=/usr\nlibdir=/usr/lib/x86_64-linux-gnu\n")
+        (multiarch / "libopenjp2.pc").write_text("prefix=/usr\nlibdir=/usr/lib/x86_64-linux-gnu\n")
+
+        def fake_run(args, **kwargs):
+            if args[1] == "--variable=pcfiledir":
+                return result(str(shim_dir) + "\n")
+            if args[1] == "--variable=prefix":
+                return result(str(self.root / "usr") + "\n")
+            if args[1] == "--variable=libdir":
+                return result(str(libdir) + "\n")
+            return result("2.5.3\n")
+
+        with mock.patch.object(collect, "run", side_effect=fake_run):
+            resolved = collect.resolve_modules("pkg-config", ["libopenjp2"], install)
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(Path(resolved[0]["pcfile"]).resolve(), (multiarch / "libopenjp2.pc").resolve())
+        self.assertEqual(resolved[0]["version"], "2.5.3")
+
     def test_macos_collector_follows_opt_symlink_to_cellar_keg(self):
         keg = self.root / "Cellar" / "snappy" / "1.3.1"
         (keg / "lib").mkdir(parents=True)
