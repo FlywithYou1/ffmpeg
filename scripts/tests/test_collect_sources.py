@@ -207,15 +207,39 @@ class CollectorTests(unittest.TestCase):
         def fake_download(url, target, algorithm, expected):
             Path(target).write_bytes(b"snappy source archive")
 
+        source = {"url": "https://example.org/snappy-1.3.1.tar.gz", "checksum": "a" * 64,
+                  "revision": None, "tag": None, "info": '{"formulae": []}\n'}
         with mock.patch.object(collect, "brew_library", return_value=str(opt / "lib" / "libsnappy.1.3.1.dylib")), \
-             mock.patch.object(collect, "brew_formula_source", return_value=("https://example.org/snappy-1.3.1.tar.gz", "a" * 64)), \
-             mock.patch.object(collect, "download", side_effect=fake_download), \
-             mock.patch.object(collect, "run", return_value=result("class Snappy < Formula\n")):
+             mock.patch.object(collect, "brew_formula_source", return_value=source), \
+             mock.patch.object(collect, "download", side_effect=fake_download):
             records, omissions = collect.collect_macos(self.root, [{"module": "snappy", "pcfile": None, "version": "1.3.1"}])
         self.assertEqual(omissions, [])
         self.assertEqual([record["id"] for record in records], ["homebrew:snappy@1.3.1"])
         self.assertEqual(records[0]["package"], "snappy")
         self.assertEqual(records[0]["version"], "1.3.1")
+        self.assertIn("sources/homebrew/snappy-1.3.1/snappy.json", records[0]["files"])
+        self.assertIn("sources/homebrew/snappy-1.3.1/snappy-1.3.1.tar.gz", records[0]["files"])
+
+    def test_macos_collector_archives_git_source_formula(self):
+        keg = self.root / "Cellar" / "x264" / "r3222" / "lib"
+        keg.mkdir(parents=True)
+        (keg / "libx264.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+        revision = "b35605ace3ddf7c1a5d67a2eb553f034aef41d55"
+        source = {"url": "https://example.org/x264.git", "checksum": None,
+                  "revision": revision, "tag": None, "info": '{"formulae": []}'}
+
+        def fake_archive(url, archive, work, *, revision=None, tag=None, prefix):
+            Path(archive).write_bytes(b"git archive")
+
+        with mock.patch.object(collect, "brew_formula_source", return_value=source), \
+             mock.patch.object(collect, "archive_git_source", side_effect=fake_archive) as archive_mock:
+            records, omissions = collect.collect_macos(
+                self.root, [{"module": "x264", "pcfile": str(keg / "libx264.dylib"), "version": "r3222"}])
+        self.assertEqual(omissions, [])
+        self.assertEqual([record["id"] for record in records], ["homebrew:x264@r3222"])
+        self.assertIn("sources/homebrew/x264-r3222/x264-r3222.tar.gz", records[0]["files"])
+        self.assertIn("sources/homebrew/x264-r3222/x264.json", records[0]["files"])
+        self.assertEqual(archive_mock.call_args.kwargs["revision"], revision)
 
     def test_linux_collector_reports_unattributable_module(self):
         with mock.patch.object(collect, "enable_deb_src"):
@@ -305,7 +329,7 @@ class CollectorTests(unittest.TestCase):
         keg.parent.mkdir(parents=True)
         keg.write_bytes(b"\xcf\xfa\xed\xfe")
         with mock.patch.object(collect, "brew_library", return_value=str(keg)), \
-             mock.patch.object(collect, "brew_formula_source", return_value=(None, None)):
+             mock.patch.object(collect, "brew_formula_source", return_value=None):
             records, omissions = collect.collect_macos(self.root, [{"module": "snappy", "pcfile": None, "version": "1.2.1"}])
         self.assertTrue(any("snappy" in omission for omission in omissions))
         self.assertEqual(records, [])
@@ -408,15 +432,31 @@ class CollectorTests(unittest.TestCase):
         self.assertFalse(collect.port_fetches_source(helper))
         self.assertTrue(collect.port_fetches_source(real))
 
-    def test_brew_formula_source_requires_url_and_checksum(self):
-        with mock.patch.object(collect, "run", return_value=result('  url "https://example.org/x.tar.gz"\n  sha256 "' + "a" * 64 + '"\n')):
-            url, checksum = collect.brew_formula_source("x264")
-        self.assertEqual(url, "https://example.org/x.tar.gz")
-        self.assertEqual(checksum, "a" * 64)
+    def test_brew_formula_source_reads_json_info(self):
+        payload = json.dumps({"formulae": [{"urls": {"stable": {
+            "url": "https://example.org/snappy.tar.gz", "checksum": "a" * 64,
+            "revision": None, "tag": None}}}]})
+        with mock.patch.object(collect, "run", return_value=result("Warning: banner\n" + payload)) as runner:
+            source = collect.brew_formula_source("snappy")
+        self.assertEqual(source["url"], "https://example.org/snappy.tar.gz")
+        self.assertEqual(source["checksum"], "a" * 64)
+        self.assertTrue(source["info"].startswith("{"))
+        self.assertEqual(runner.call_args.args[0][:4], ["brew", "info", "--json=v2", "--formula"])
 
-    def test_brew_formula_without_checksum_is_rejected(self):
-        with mock.patch.object(collect, "run", return_value=result('  url "https://example.org/x.tar.gz"\n')):
-            self.assertEqual(collect.brew_formula_source("x264"), (None, None))
+    def test_brew_formula_source_reads_git_revision_without_checksum(self):
+        payload = json.dumps({"formulae": [{"urls": {"stable": {
+            "url": "https://example.org/x264.git", "checksum": None,
+            "revision": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55", "tag": None}}}]})
+        with mock.patch.object(collect, "run", return_value=result(payload)):
+            source = collect.brew_formula_source("x264")
+        self.assertEqual(source["url"], "https://example.org/x264.git")
+        self.assertIsNone(source["checksum"])
+        self.assertEqual(source["revision"], "b35605ace3ddf7c1a5d67a2eb553f034aef41d55")
+        self.assertIsNone(source["tag"])
+
+    def test_brew_formula_source_rejects_invalid_json(self):
+        with mock.patch.object(collect, "run", return_value=result("not json")):
+            self.assertIsNone(collect.brew_formula_source("x264"))
 
     def test_macos_sdk_shims_are_system_modules(self):
         # Apple ships zlib/bzip2 in the SDK; Homebrew only adds a .pc shim.

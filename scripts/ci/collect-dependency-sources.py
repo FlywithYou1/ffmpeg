@@ -357,15 +357,85 @@ def collect_linux(output, modules):
 
 # ---------------------------------------------------------------- macOS (brew)
 
-def brew_formula_source(formula):
-    """Return (url, sha256) declared by the installed keg's formula."""
-    result = run(["brew", "cat", formula], check=False, timeout=300)
-    text = result.stdout if result.returncode == 0 else ""
-    urls = re.findall(r'^\s*url\s+"([^"]+)"', text, re.M)
-    checksums = re.findall(r'^\s*sha256\s+"([0-9a-fA-F]{64})"', text, re.M)
-    if urls and checksums:
-        return urls[0], checksums[0]
-    return None, None
+def brew_formula_source(formula, env=None):
+    """Return stable source metadata from Homebrew's JSON API.
+
+    Homebrew installs formulae through the JSON API and no longer keeps
+    Formula/*.rb files on disk, so `brew cat` fails for most installations.
+    `brew info --json=v2 --formula` works in API mode and includes the stable
+    archive checksum or, for VCS formulae, the exact revision/tag.
+    """
+    result = run(["brew", "info", "--json=v2", "--formula", formula],
+                 check=False, timeout=300, env=env)
+    if result.returncode != 0:
+        return None
+    text = result.stdout
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    json_text = text[start:end + 1]
+    try:
+        payload = json.loads(json_text)
+    except json.JSONDecodeError:
+        return None
+    formulae = payload.get("formulae") if isinstance(payload, dict) else None
+    if not isinstance(formulae, list) or not formulae:
+        return None
+    stable = (formulae[0].get("urls") or {}).get("stable") or {}
+    url = stable.get("url")
+    if not url:
+        return None
+    return {"url": url, "checksum": stable.get("checksum") or None,
+            "revision": stable.get("revision") or None,
+            "tag": stable.get("tag") or None, "info": json_text}
+
+
+def archive_git_source(url, archive, work, *, revision=None, tag=None, prefix):
+    """Create a source tarball for a git-based Homebrew formula at its pinned ref."""
+    if not revision and not tag:
+        raise CollectError(f"Homebrew formula source has no checksum or git revision: {url}")
+    repo = work / (archive.name + ".git")
+    shutil.rmtree(repo, ignore_errors=True)
+    repo.mkdir(parents=True, exist_ok=True)
+    try:
+        if tag:
+            run(["git", "clone", "--depth", "1", "--branch", tag, url, str(repo)],
+                timeout=3600)
+            target = "HEAD"
+        else:
+            run(["git", "init", "-q", str(repo)], timeout=120)
+            run(["git", "-C", str(repo), "remote", "add", "origin", url], timeout=120)
+            fetched = run(["git", "-C", str(repo), "fetch", "--depth", "1",
+                           "origin", revision], check=False, timeout=3600)
+            if fetched.returncode:
+                # Some hosts do not allow fetching an unadvertised commit SHA.
+                fetched = run(["git", "-C", str(repo), "fetch", "--depth", "1",
+                               "origin"], check=False, timeout=3600)
+            if fetched.returncode:
+                run(["git", "-C", str(repo), "fetch", "origin"], timeout=3600)
+            target = revision or "FETCH_HEAD"
+        if revision and run(["git", "-C", str(repo), "cat-file", "-e",
+                             f"{revision}^{{commit}}"], check=False,
+                            timeout=60).returncode:
+            run(["git", "-C", str(repo), "fetch", "origin"], timeout=3600)
+            target = revision
+        actual = run(["git", "-C", str(repo), "rev-parse", "--verify",
+                      f"{target}^{{commit}}"], timeout=60).stdout.strip()
+        if revision and actual != revision:
+            # A moved/mispointed tag must not silently archive another commit.
+            fetched = run(["git", "-C", str(repo), "fetch", "--depth", "1",
+                           "origin", revision], check=False, timeout=3600)
+            if fetched.returncode:
+                run(["git", "-C", str(repo), "fetch", "origin"], timeout=3600)
+            actual = run(["git", "-C", str(repo), "rev-parse", "--verify",
+                          f"{revision}^{{commit}}"], timeout=60).stdout.strip()
+        if revision and actual != revision:
+            raise CollectError(f"git revision mismatch for {url}: "
+                               f"expected {revision}, got {actual}")
+        run(["git", "-C", str(repo), "archive", "--format=tar.gz",
+             f"--prefix={prefix}/", "-o", str(archive), actual], timeout=600)
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
 
 
 def brew_library(module, env):
@@ -401,6 +471,10 @@ def collect_macos(output, modules):
     cache.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["HOMEBREW_CACHE"] = str(cache)
+    env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    env["HOMEBREW_NO_ENV_HINTS"] = "1"
+    git_work = output / "work" / "homebrew-git"
+    git_work.mkdir(parents=True, exist_ok=True)
     formulas = {}
     for entry in modules:
         if not entry["pcfile"]:
@@ -429,24 +503,29 @@ def collect_macos(output, modules):
             continue
         formulas.setdefault((parts[index + 1], parts[index + 2]), []).append(entry["module"])
     for (formula, version), owned in sorted(formulas.items()):
-        url, checksum = brew_formula_source(formula)
-        if not url:
+        source = brew_formula_source(formula, env)
+        if not source:
             omissions.append(f"{formula}: no source url in the installed formula")
             continue
         destination = output / "sources" / "homebrew" / f"{formula}-{version}"
         destination.mkdir(parents=True, exist_ok=True)
-        archive = destination / Path(url.split("?")[0]).name
+        url = source["url"]
         try:
-            download(url, archive, "sha256", checksum)
+            if source["checksum"]:
+                archive = destination / Path(url.split("?")[0]).name
+                download(url, archive, "sha256", source["checksum"])
+            else:
+                archive = destination / f"{formula}-{version}.tar.gz"
+                archive_git_source(url, archive, git_work,
+                                   revision=source["revision"], tag=source["tag"],
+                                   prefix=f"{formula}-{version}")
         except (OSError, CollectError) as exc:
             omissions.append(f"{formula}: {exc}")
             continue
         files = [archive]
-        result = run(["brew", "cat", formula], check=False, timeout=300, env=env)
-        if result.returncode == 0:
-            formula_copy = destination / f"{formula}.rb"
-            formula_copy.write_text(result.stdout, encoding="utf-8")
-            files.append(formula_copy)
+        formula_copy = destination / f"{formula}.json"
+        formula_copy.write_text(source["info"], encoding="utf-8")
+        files.append(formula_copy)
         record = {"id": f"homebrew:{formula}@{version}", "manager": "homebrew",
                   "package": formula, "version": version, "modules": sorted(owned),
                   "source_urls": [url], "files": {}}
