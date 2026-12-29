@@ -51,7 +51,10 @@ class WorkflowSyntaxTests(unittest.TestCase):
         self.assertNotIn('if: false', text)
         for platform in ('linux', 'windows', 'macos'):
             self.assertIn(f'collect-dependency-sources.py --platform {platform}', text)
-        self.assertIn('sudo apt-get upgrade -y -qq', text)
+        self.assertIn('policy-rc.d', text)
+        self.assertIn('NEEDRESTART_MODE=l', text)
+        self.assertRegex(text, r'apt-get .*upgrade -y -qq')
+        self.assertLess(text.index('policy-rc.d'), text.index('upgrade -y -qq'))
         self.assertNotIn('- id: x86-all-av2', text)
         self.assertNotIn('- id: arm64-av2', text)
         for job, following in (('linux', 'windows'), ('windows', 'macos-arm'), ('macos-arm', 'release')):
@@ -70,16 +73,22 @@ class WorkflowSyntaxTests(unittest.TestCase):
             self.assertNotRegex(script, r'\b224c347d')
         self.assertFalse((ROOT / 'scripts/ci/avm-ref.txt').exists())
 
-    def test_windows_arm64_cuda_uses_minimal_redistributables(self):
-        # The 2.6 GB local installer could not fit the 14 GB runner and an
-        # install with no GPU/disk space killed the runner. Assemble only the
-        # needed compiler/runtime packages from NVIDIA's redistributable zips.
+    def test_windows_cuda_uses_minimal_redistributables(self):
+        # The 2.6 GB local installer could not fit the 14 GB runner and the
+        # installer sporadically exits with 0xE0E00064. Both Windows x64 and
+        # ARM64 assemble the needed compiler/runtime packages from NVIDIA's
+        # redistributable zips instead of running the installer.
         text = (ROOT / '.github/workflows/build-ffmpeg.yml').read_text()
         windows = text.split('  windows:', 1)[1].split('  macos-arm:', 1)[0]
-        self.assertIn('redistrib_${version}.0.json', windows)
+        self.assertNotIn('mjun0812/setup-cuda', windows)
+        self.assertIn("$platform = if ('${{ matrix.cuda_native_arm }}' -eq 'true') { 'windows-arm64' } else { 'windows-x86_64' }", windows)
+        self.assertIn('redistrib_${candidate}.0.json', windows)
         self.assertIn("$components = @('cuda_nvcc', 'cuda_crt', 'cuda_cudart', 'cccl', 'libnvvm', 'libnvptxcompiler')", windows)
         self.assertNotIn("'-s', 'cuda_nvcc'", windows)
         self.assertNotIn("@('-y', '-gm2', '-s', '-n')", windows)
+        self.assertIn(r'"lib\$arch\cuda.lib"', windows)
+        self.assertIn(r'"lib\$arch\cudart.lib"', windows)
+        self.assertIn(r'"$root\bin\$arch" | Out-File $env:GITHUB_PATH', windows)
         self.assertIn('CUDA_LIB_DIR="${CUDA_HOME_MIXED}/lib/${ARCH}"', windows)
         self.assertIn('CL="${CUDA_HOME_MIXED}/lib/${VSCMD_ARG_TGT_ARCH:-x64}"', windows)
         self.assertNotIn(r"C:\hostedtoolcache\windows\Python", windows)

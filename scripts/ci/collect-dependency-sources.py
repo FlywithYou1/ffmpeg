@@ -114,13 +114,30 @@ def resolve_modules(pkg_config, modules, install_root):
         if not path.is_file():
             resolved.append({"module": module, "pcfile": None, "version": version or "unknown"})
             continue
+        # pcfiledir only tells us where the .pc was found. On macOS the build
+        # copies Homebrew .pc files into the install prefix, so use the .pc's
+        # declared prefix to distinguish local builds from third-party shims.
+        prefix_query = run([pkg_config, "--variable=prefix", module], check=False, timeout=60)
+        prefix = prefix_query.stdout.strip() if prefix_query.returncode == 0 else ""
+        origin = Path(prefix) if prefix else Path(directory)
         try:
-            inside = Path(directory).resolve().is_relative_to(root)
+            inside = origin.resolve().is_relative_to(root)
         except (OSError, ValueError):
             inside = False
         if inside:
             # Built by this project (VMAF, zimg); its source is archived already.
             continue
+        try:
+            copied_shim = path.resolve().is_relative_to(root)
+        except (OSError, ValueError):
+            copied_shim = False
+        if copied_shim and prefix:
+            real_prefix = Path(prefix).resolve()
+            for subdir in ("lib", "share"):
+                candidate = real_prefix / subdir / "pkgconfig" / (module + ".pc")
+                if candidate.is_file():
+                    path = candidate
+                    break
         resolved.append({"module": module, "pcfile": str(path), "version": version or "unknown"})
     return resolved
 
@@ -387,11 +404,14 @@ def collect_macos(output, modules):
                 omissions.append(f"{entry['module']}: no .pc and no Homebrew library found")
                 continue
             entry = {**entry, "pcfile": located}
-        parts = Path(entry["pcfile"]).parent.parts
+        # /opt/homebrew/opt/<formula> is a symlink into Cellar; resolve it
+        # before looking for the keg path.
+        pcfile = Path(entry["pcfile"]).resolve()
+        parts = pcfile.parent.parts
         if "Cellar" not in parts:
             # Apple ships zlib, bzip2 and iconv in the SDK; Homebrew only adds a
             # .pc shim under Library/Homebrew/os/mac/pkgconfig, never a keg.
-            if is_macos_sdk_shim(entry["pcfile"]):
+            if is_macos_sdk_shim(str(pcfile)):
                 system_modules.append(entry["module"])
                 continue
             omissions.append(f"{entry['module']}: {entry['pcfile']} is not a Homebrew keg")

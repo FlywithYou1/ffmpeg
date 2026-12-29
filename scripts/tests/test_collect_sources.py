@@ -4,6 +4,7 @@ All network, apt, brew and vcpkg calls are mocked; no source is downloaded.
 """
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -123,6 +124,70 @@ class CollectorTests(unittest.TestCase):
         with mock.patch.object(collect, "run", side_effect=fake_run):
             resolved = collect.resolve_modules("pkg-config", ["snappy"], self.root)
         self.assertEqual(resolved, [{"module": "snappy", "pcfile": None, "version": "1.2.1"}])
+
+    def test_resolve_modules_skips_local_build_by_pc_prefix(self):
+        install = self.root / "install"
+        pc_dir = install / "lib" / "pkgconfig"
+        pc_dir.mkdir(parents=True)
+        (pc_dir / "libvmaf.pc").write_text(f"prefix={install}\n")
+
+        def fake_run(args, **kwargs):
+            if args[1] == "--variable=pcfiledir":
+                return result(str(pc_dir) + "\n")
+            if args[1] == "--variable=prefix":
+                return result(str(install) + "\n")
+            return result("3.2.0\n")
+
+        with mock.patch.object(collect, "run", side_effect=fake_run):
+            resolved = collect.resolve_modules("pkg-config", ["libvmaf"], install)
+        self.assertEqual(resolved, [])
+
+    def test_resolve_modules_redirects_copied_brew_pc_to_real_keg(self):
+        install = self.root / "install"
+        shim_dir = install / "lib" / "pkgconfig"
+        shim_dir.mkdir(parents=True)
+        keg = self.root / "Cellar" / "x264" / "r3108"
+        keg_pc = keg / "lib" / "pkgconfig"
+        keg_pc.mkdir(parents=True)
+        (shim_dir / "x264.pc").write_text("prefix=/opt/homebrew/Cellar/x264/r3108\n")
+        (keg_pc / "x264.pc").write_text("prefix=/opt/homebrew/Cellar/x264/r3108\n")
+
+        def fake_run(args, **kwargs):
+            if args[1] == "--variable=pcfiledir":
+                return result(str(shim_dir) + "\n")
+            if args[1] == "--variable=prefix":
+                return result(str(keg) + "\n")
+            return result("0.164\n")
+
+        with mock.patch.object(collect, "run", side_effect=fake_run):
+            resolved = collect.resolve_modules("pkg-config", ["x264"], install)
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(Path(resolved[0]["pcfile"]).resolve(), (keg_pc / "x264.pc").resolve())
+        self.assertEqual(resolved[0]["version"], "0.164")
+
+    def test_macos_collector_follows_opt_symlink_to_cellar_keg(self):
+        keg = self.root / "Cellar" / "snappy" / "1.3.1"
+        (keg / "lib").mkdir(parents=True)
+        (keg / "lib" / "libsnappy.1.3.1.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+        opt = self.root / "opt" / "snappy"
+        opt.parent.mkdir(parents=True)
+        try:
+            os.symlink(keg, opt, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable (needs privilege on Windows)")
+
+        def fake_download(url, target, algorithm, expected):
+            Path(target).write_bytes(b"snappy source archive")
+
+        with mock.patch.object(collect, "brew_library", return_value=str(opt / "lib" / "libsnappy.1.3.1.dylib")), \
+             mock.patch.object(collect, "brew_formula_source", return_value=("https://example.org/snappy-1.3.1.tar.gz", "a" * 64)), \
+             mock.patch.object(collect, "download", side_effect=fake_download), \
+             mock.patch.object(collect, "run", return_value=result("class Snappy < Formula\n")):
+            records, omissions = collect.collect_macos(self.root, [{"module": "snappy", "pcfile": None, "version": "1.3.1"}])
+        self.assertEqual(omissions, [])
+        self.assertEqual([record["id"] for record in records], ["homebrew:snappy@1.3.1"])
+        self.assertEqual(records[0]["package"], "snappy")
+        self.assertEqual(records[0]["version"], "1.3.1")
 
     def test_linux_collector_reports_unattributable_module(self):
         with mock.patch.object(collect, "enable_deb_src"):
