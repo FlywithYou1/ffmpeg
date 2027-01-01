@@ -154,6 +154,8 @@ sudo apt-get install -y build-essential yasm nasm pkg-config meson ninja-build \
   libbs2b-dev libaribb24-dev libplacebo-dev librubberband-dev libvidstab-dev
 ```
 
+CI 的 Linux 任务会把 Ubuntu 软件源及依赖源码下载统一改为 `http://azure.archive.ubuntu.com/ubuntu/`（`archive/security/ports.ubuntu.com` 和 `mirror+file` 均重写为该镜像），避免部分 runner 上源码下载过慢。
+
 ```bash
 # NVIDIA (x86_64)
 bash scripts/build-linux-nvidia.sh

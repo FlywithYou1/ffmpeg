@@ -47,7 +47,10 @@ class WorkflowSyntaxTests(unittest.TestCase):
             'ffmpeg-windows-x86-all-av2.zip', 'ffmpeg-macos-arm.tar.xz', 'ffmpeg-macos-arm-av2.tar.xz',
         }
         self.assertEqual(artifacts, expected)
+        self.assertEqual(len(expected), 19)
         self.assertRegex(text, r'(?m)^  release:\n    name: 创建 GitHub Release')
+        self.assertIn('if len(assets) != 19:', text)
+        self.assertIn('Expected all 19 release assets', text)
         self.assertNotIn('if: false', text)
         for platform in ('linux', 'windows', 'macos'):
             self.assertIn(f'collect-dependency-sources.py --platform {platform}', text)
@@ -64,6 +67,22 @@ class WorkflowSyntaxTests(unittest.TestCase):
         self.assertIn('--enable-libjxl', windows)
         self.assertIn('--enable-cuda-nvcc', windows)
         self.assertNotIn('--enable-cuda-llvm', windows)
+
+    def test_ubuntu_mirror_is_azure_and_snap_packages_are_held(self):
+        text = (ROOT / '.github/workflows/build-ffmpeg.yml').read_text()
+        self.assertIn('切换 Ubuntu 软件源到 Azure 镜像', text)
+        self.assertIn('http://azure.archive.ubuntu.com/ubuntu/', text)
+        for mirror in ('http://archive.ubuntu.com', 'https://archive.ubuntu.com',
+                       'http://security.ubuntu.com', 'https://security.ubuntu.com',
+                       'http://ports.ubuntu.com', 'https://ports.ubuntu.com'):
+            self.assertNotIn(mirror, text)
+        # Snap transitional packages (firefox) run snap in their preinst and
+        # fail the whole upgrade when the snap store is slow; hold them first.
+        self.assertIn('apt-mark hold', text)
+        self.assertIn("'firefox*'", text)
+        self.assertLess(text.index('apt-mark hold'), text.index('upgrade -y -qq'))
+        gcc_step = text.split('name: 使用 GCC 16.2', 1)[1].split('- name:', 1)[0]
+        self.assertIn('MIRROR="http://azure.archive.ubuntu.com/ubuntu"', gcc_step)
 
     def test_avm_follows_the_branch_head(self):
         for name in ('build-avm.sh', 'build-avm-windows.ps1'):

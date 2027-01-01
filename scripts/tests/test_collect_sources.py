@@ -367,11 +367,64 @@ class CollectorTests(unittest.TestCase):
             collect.enable_deb_src(root)
         listed = (root / "sources.list.d" / "ffmpeg-deb-src.list").read_text()
         deb822 = (root / "sources.list.d" / "ffmpeg-deb-src.sources").read_text()
-        self.assertIn("deb-src http://archive.ubuntu.com/ubuntu noble main", listed)
-        self.assertIn("Types: deb-src", deb822)
+        self.assertIn("deb-src http://azure.archive.ubuntu.com/ubuntu/ noble main", listed)
+        self.assertIn("URIs: http://azure.archive.ubuntu.com/ubuntu/", deb822)
         self.assertIn("Suites: noble", deb822)
         self.assertIn("Components: main universe", deb822)
         self.assertTrue(any("apt-get" in " ".join(map(str, call.args[0])) for call in runner.call_args_list))
+
+    def test_deb_src_ubuntu_mirror_uses_azure_for_mirror_file_and_ports(self):
+        root = self.root / "apt"
+        (root / "sources.list.d").mkdir(parents=True)
+        (root / "sources.list.d" / "ubuntu.sources").write_text(
+            "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+            "Suites: resolute resolute-updates resolute-security\nComponents: main universe\n")
+        (root / "sources.list").write_text(
+            "deb http://ports.ubuntu.com/ubuntu-ports noble main\n")
+        with mock.patch.object(collect, "run", return_value=result("")):
+            collect.enable_deb_src(root)
+        deb822 = (root / "sources.list.d" / "ffmpeg-deb-src.sources").read_text()
+        self.assertIn("URIs: http://azure.archive.ubuntu.com/ubuntu/", deb822)
+        self.assertNotIn("mirror+file", deb822)
+        listed = (root / "sources.list.d" / "ffmpeg-deb-src.list").read_text()
+        self.assertIn("deb-src http://azure.archive.ubuntu.com/ubuntu/ noble main", listed)
+        self.assertNotIn("ports.ubuntu.com", listed)
+
+    def test_vcpkg_download_plan_retries_transient_failures(self):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                return result("error: curl operation failed with response code 502.\n", code=1)
+            return result("downloaded\n", code=0)
+
+        with mock.patch.object(collect, "run", side_effect=fake_run), \
+             mock.patch.object(collect.time, "sleep") as sleeper:
+            outcome = collect.vcpkg_download_plan(["vcpkg.exe", "install"], self.root / "scratch", self.root, {})
+        self.assertEqual(outcome.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][-1], f"--x-install-root={self.root / 'scratch'}")
+        sleeper.assert_called_once_with(15)
+
+    def test_vcpkg_download_plan_falls_back_when_option_is_unknown(self):
+        def fake_run(args, **kwargs):
+            if any(arg.startswith("--x-install-root=") for arg in args):
+                return result("Unknown option --x-install-root\n", code=1)
+            return result("downloaded\n", code=0)
+
+        with mock.patch.object(collect, "run", side_effect=fake_run), \
+             mock.patch.object(collect.time, "sleep") as sleeper:
+            outcome = collect.vcpkg_download_plan(["vcpkg.exe", "install"], self.root / "scratch", self.root, {})
+        self.assertEqual(outcome.returncode, 0)
+        sleeper.assert_not_called()
+
+    def test_vcpkg_download_plan_gives_up_after_attempts(self):
+        with mock.patch.object(collect, "run", return_value=result("502", code=1)) as runner, \
+             mock.patch.object(collect.time, "sleep"):
+            outcome = collect.vcpkg_download_plan(["vcpkg.exe", "install"], self.root / "scratch", self.root, {})
+        self.assertEqual(outcome.returncode, 1)
+        self.assertEqual(runner.call_count, 4)
 
     def test_missing_apt_configuration_is_rejected(self):
         with mock.patch.object(collect, "run", return_value=result("")):

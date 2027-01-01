@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -188,6 +189,17 @@ def write_privileged(path, text):
         raise CollectError(f"Cannot write {path}: {process.stderr.strip()}")
 
 
+UBUNTU_AZURE_MIRROR = "http://azure.archive.ubuntu.com/ubuntu/"
+UBUNTU_MIRROR_URI = re.compile(
+    r"(?:https?://(?:(?:azure\.archive|us-east-2\.ec2\.archive|archive|security|ports)\.ubuntu\.com/ubuntu(?:-ports)?/?)|mirror\+file:/etc/apt/apt-mirrors\.txt)"
+)
+
+
+def azure_ubuntu_mirror(value):
+    """Force Ubuntu archive/mirrorlist URIs to the Azure Ubuntu mirror."""
+    return UBUNTU_MIRROR_URI.sub(UBUNTU_AZURE_MIRROR, value)
+
+
 def enable_deb_src(apt_root=Path("/etc/apt")):
     """Add matching deb-src entries so that apt-get source can run."""
     legacy = []
@@ -196,8 +208,8 @@ def enable_deb_src(apt_root=Path("/etc/apt")):
     if sources_list.is_file():
         for line in sources_list.read_text(encoding="utf-8", errors="replace").splitlines():
             stripped = line.strip()
-            if stripped.startswith("deb ") and "://" in stripped:
-                legacy.append(stripped.replace("deb ", "deb-src ", 1))
+            if stripped.startswith("deb ") and ("://" in stripped or "mirror+file:" in stripped):
+                legacy.append(azure_ubuntu_mirror(stripped.replace("deb ", "deb-src ", 1)))
     directory = apt_root / "sources.list.d"
     if directory.is_dir():
         for path in sorted(directory.glob("*.sources")):
@@ -212,8 +224,9 @@ def enable_deb_src(apt_root=Path("/etc/apt")):
                         fields[key.strip()] = value.strip()
                 if not fields.get("URIs") or not fields.get("Suites"):
                     continue
+                uris = " ".join(azure_ubuntu_mirror(token) for token in fields["URIs"].split())
                 deb822.append("Types: deb-src\nURIs: {0}\nSuites: {1}\nComponents: {2}\n".format(
-                    fields.get("URIs"), fields.get("Suites"), fields.get("Components", "main")))
+                    uris, fields.get("Suites"), fields.get("Components", "main")))
     if legacy:
         try:
             directory.mkdir(parents=True, exist_ok=True)
@@ -609,6 +622,32 @@ def port_source_keys(port, name):
     return {key for key in keys if len(key) >= 3}
 
 
+def vcpkg_download_plan(common, scratch_install, manifest_root, env, attempts=4):
+    """Run vcpkg's download-only plan, retrying transient download failures.
+
+    The plan also fetches tool dependencies (for example CMake) into
+    <downloads-root>/tools. A transient 5xx from GitHub aborts the entire plan
+    and starves every later port of its source archive, so retry while keeping
+    the already-downloaded files.
+    """
+    result = None
+    for option in (f"--x-install-root={scratch_install}", f"--install-root={scratch_install}"):
+        unknown_option = False
+        for attempt in range(1, attempts + 1):
+            result = run([*common, option], cwd=manifest_root, check=False, timeout=5400, env=env)
+            if result.returncode == 0:
+                return result
+            output = (result.stdout or "").lower()
+            if any(token in output for token in ("unknown option", "unrecognized", "invalid option", "unknown argument")):
+                unknown_option = True
+                break
+            if attempt < attempts:
+                time.sleep(15 * attempt)
+        if not unknown_option:
+            return result
+    return result
+
+
 def collect_windows(output, vcpkg_root, vcpkg_installed, manifest_root, triplet):
     records = []
     omissions = []
@@ -617,6 +656,11 @@ def collect_windows(output, vcpkg_root, vcpkg_installed, manifest_root, triplet)
     downloads.mkdir(parents=True, exist_ok=True)
     buildtrees = output / "work" / "vcpkg-buildtrees"
     buildtrees.mkdir(parents=True, exist_ok=True)
+    # Reuse tools (CMake, 7zip, ...) already fetched for the build step so the
+    # planning pass does not depend on re-downloading them from GitHub.
+    tools_cache = Path(vcpkg_root) / "downloads" / "tools"
+    if tools_cache.is_dir() and not (downloads / "tools").exists():
+        shutil.copytree(tools_cache, downloads / "tools", dirs_exist_ok=True)
     # An already-installed tree makes vcpkg skip downloading sources, so point
     # it at a scratch install root to force a full download plan.
     scratch_install = output / "work" / "vcpkg-install-root"
@@ -628,11 +672,7 @@ def collect_windows(output, vcpkg_root, vcpkg_installed, manifest_root, triplet)
     # A populated binary cache lets vcpkg skip ports entirely, including their
     # source download, so clear it for this planning pass as well.
     env = dict(os.environ, VCPKG_BINARY_SOURCES="clear")
-    result = None
-    for option in (f"--install-root={scratch_install}", f"--x-install-root={scratch_install}"):
-        result = run([*common, option], cwd=manifest_root, check=False, timeout=5400, env=env)
-        if result.returncode == 0:
-            break
+    result = vcpkg_download_plan(common, scratch_install, manifest_root, env)
     if result.returncode:
         omissions.append("vcpkg --only-downloads failed: " + result.stdout.strip()[:400])
     sha = vcpkg_git_sha(vcpkg_root)

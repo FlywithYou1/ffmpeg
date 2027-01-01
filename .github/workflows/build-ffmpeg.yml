@@ -205,6 +205,17 @@ jobs:
           mkdir -p "$BUILD_ROOT"
           echo "CI_BUILD_ROOT=$BUILD_ROOT" >> "$GITHUB_ENV"
 
+      - name: 切换 Ubuntu 软件源到 Azure 镜像
+        run: |
+          # 统一使用 Azure 镜像；同时去掉 mirror+file 列表，避免路由到外部慢源。
+          for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+            [ -f "$file" ] || continue
+            sudo sed -i -E \
+              -e 's#https?://(azure\.archive|us-east-2\.ec2\.archive|archive|security|ports)\.ubuntu\.com/ubuntu(-ports)?/?#http://azure.archive.ubuntu.com/ubuntu/#g' \
+              -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt#http://azure.archive.ubuntu.com/ubuntu/#g' \
+              "$file"
+          done
+
       - name: 安装依赖
         run: |
           sudo apt-get update -qq
@@ -227,6 +238,13 @@ jobs:
             printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d > /dev/null
             sudo chmod +x /usr/sbin/policy-rc.d
           fi
+          # firefox 等 snap 过渡包的 preinst 会现场调用 snap，snap 商店超时会导致
+          # 整个 apt upgrade 失败；升级前先 hold 已安装的 snap 过渡包。
+          snap_packages="$(dpkg-query -W -f='${Status}\t${Package}\n' 'firefox*' 'thunderbird*' 'chromium-browser*' 2>/dev/null \
+            | awk '/^install ok installed/{print $4}' || true)"
+          if [ -n "$snap_packages" ]; then
+            sudo apt-mark hold $snap_packages > /dev/null
+          fi
           sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
             apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade -y -qq
 
@@ -234,9 +252,8 @@ jobs:
         run: |
           # 26.04 自带 gcc-16 是 2026-03 的 trunk 快照；16.2.0 只在 26.10 源里。
           # 只给工具链包提高 pin 优先级，其余仍取 26.04，避免整体升级。
-          . /etc/os-release
-          ARCH="$(dpkg --print-architecture)"
-          if [ "$ARCH" = arm64 ]; then MIRROR="http://ports.ubuntu.com/ubuntu-ports"; else MIRROR="http://archive.ubuntu.com/ubuntu"; fi
+          # Azure 镜像同时提供 amd64/arm64 的 resolute 与 stonking 源。
+          MIRROR="http://azure.archive.ubuntu.com/ubuntu"
           echo "deb $MIRROR stonking main universe" | sudo tee /etc/apt/sources.list.d/stonking.list > /dev/null
           printf '%s\n' \
             'Package: gcc-16* g++-16* cpp-16* libstdc++-16-dev* libstdc++6 libgcc-s1' \
@@ -1386,8 +1403,8 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           assets = list(Path('release-assets').iterdir())
-          if len(assets) != 17:
-              raise SystemExit(f'Expected all 17 release assets, found {len(assets)}')
+          if len(assets) != 19:
+              raise SystemExit(f'Expected all 19 release assets, found {len(assets)}')
           for asset in assets:
               size = asset.stat().st_size
               if not 0 < size < 2 * 1024**3:
